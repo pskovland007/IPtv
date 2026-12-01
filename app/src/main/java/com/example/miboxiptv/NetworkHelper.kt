@@ -102,7 +102,7 @@ object NetworkHelper {
             if (cfg.useDoh) {
                 builder.dns(DohDns)
             }
-            if (cfg.useDpiBypass) {
+            if (cfg.useDpiBypass && android.os.Build.VERSION.SDK_INT >= android.os.Build.VERSION_CODES.Q) {
                 builder.socketFactory(DpiFragmentSocketFactory())
             }
         }

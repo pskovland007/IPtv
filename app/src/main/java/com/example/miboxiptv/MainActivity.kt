@@ -83,6 +83,8 @@ import org.videolan.libvlc.util.VLCVideoLayout
 import androidx.media3.exoplayer.analytics.AnalyticsListener
 import androidx.media3.exoplayer.hls.DefaultHlsExtractorFactory
 import androidx.media3.exoplayer.hls.HlsMediaSource
+import androidx.media3.exoplayer.hls.playlist.DefaultHlsPlaylistTracker
+import androidx.media3.exoplayer.hls.playlist.HlsPlaylistTracker
 import androidx.media3.exoplayer.source.DefaultMediaSourceFactory
 import androidx.media3.extractor.DefaultExtractorsFactory
 import androidx.media3.extractor.ts.DefaultTsPayloadReaderFactory
@@ -241,7 +243,7 @@ class MainActivity : AppCompatActivity() {
             }
             streamOkHttpClient.newBuilder()
                 .dispatcher(tokenDispatcher)
-                .connectionPool(ConnectionPool(2, 3, TimeUnit.MINUTES))
+                .connectionPool(ConnectionPool(2, 15, TimeUnit.SECONDS))
                 .build()
                 .also { tokenStreamOkHttpClientBacking = it }
         }
@@ -8131,6 +8133,9 @@ class MainActivity : AppCompatActivity() {
         if (isExplicitHls && dsFactory != null) {
             val hlsFactory = HlsMediaSource.Factory(dsFactory)
                 .setAllowChunklessPreparation(false)
+                .setPlaylistTrackerFactory { dataSourceFactory, loadErrorPolicy, parserFactory ->
+                    DefaultHlsPlaylistTracker(dataSourceFactory, loadErrorPolicy, parserFactory, 6.0)
+                }
             activeLoadErrorPolicy?.let { hlsFactory.setLoadErrorHandlingPolicy(it) }
             p.setMediaSource(hlsFactory.createMediaSource(item), true)
         } else {
@@ -8481,16 +8486,16 @@ class MainActivity : AppCompatActivity() {
         playerView.visibility = View.VISIBLE
         // Сетка буферов под короткие окна HLS (12–15 сек) без ухода позиции в минус и перескоков
         val (minBuf, maxBuf, startBuf, rebuf) = when (bufferLevel) {
-            0 -> listOf(3000, 8000, 650, 900)
-            1 -> listOf(5000, 12000, 750, 1050)
-            2 -> listOf(8000, 18000, 900, 1250)
-            else -> listOf(12000, 25000, 1100, 1500)
+            0 -> listOf(3500, 9000, 750, 1100)
+            1 -> listOf(6000, 14000, 950, 1400)
+            2 -> listOf(10000, 22000, 1200, 1800)
+            else -> listOf(15000, 30000, 1500, 2200)
         }
         val targetBytes = when (bufferLevel) {
-            0 -> 16 * 1024 * 1024
-            1 -> 24 * 1024 * 1024
-            2 -> 32 * 1024 * 1024
-            else -> 44 * 1024 * 1024
+            0 -> 20 * 1024 * 1024
+            1 -> 30 * 1024 * 1024
+            2 -> 42 * 1024 * 1024
+            else -> 56 * 1024 * 1024
         }
         val backBufferMs = 15_000
         val loadControl = DefaultLoadControl.Builder()
@@ -8521,10 +8526,19 @@ class MainActivity : AppCompatActivity() {
             .setDefaultRequestProperties(CoreEngines.headersForStreamUrl(initUrl))
         httpDataSourceFactory = dsFactory
 
-        val smartRetryPolicy = object : DefaultLoadErrorHandlingPolicy(3) {
+        val smartRetryPolicy = object : DefaultLoadErrorHandlingPolicy(4) {
             override fun getRetryDelayMsFor(loadErrorInfo: LoadErrorHandlingPolicy.LoadErrorInfo): Long {
-                val errMsg = loadErrorInfo.exception.message ?: ""
+                val ex = loadErrorInfo.exception
+                val errMsg = ex.message ?: ""
                 val isManifest = (loadErrorInfo.mediaLoadData.dataType == C.DATA_TYPE_MANIFEST)
+                if (errMsg.contains("Response code: 400")) {
+                    runCatching { tokenStreamOkHttpClientBacking?.connectionPool?.evictAll() }
+                    runCatching { streamOkHttpClientBacking?.connectionPool?.evictAll() }
+                    return if (loadErrorInfo.errorCount <= 3) 400L * loadErrorInfo.errorCount else C.TIME_UNSET
+                }
+                if (ex is HlsPlaylistTracker.PlaylistStuckException || ex is HlsPlaylistTracker.PlaylistResetException) {
+                    return if (loadErrorInfo.errorCount <= 4) 1000L else C.TIME_UNSET
+                }
                 if (errMsg.contains("Response code: 403") ||
                     errMsg.contains("Response code: 410") ||
                     errMsg.contains("SSLException") ||
@@ -8533,15 +8547,20 @@ class MainActivity : AppCompatActivity() {
                     return C.TIME_UNSET
                 }
                 if (isManifest) {
-                    if (errMsg.contains("Response code: 404") || loadErrorInfo.errorCount > 2) return C.TIME_UNSET
-                    return if (loadErrorInfo.errorCount == 1) 450L else 900L
+                    if (errMsg.contains("Response code: 404") || loadErrorInfo.errorCount > 3) return C.TIME_UNSET
+                    return when (loadErrorInfo.errorCount) {
+                        1 -> 450L
+                        2 -> 900L
+                        else -> 1500L
+                    }
                 }
-                // Для отдельных видео-сегментов (.ts/.m4s) разрешаем 3 быстрых повтора без перезапуска потока
-                if (loadErrorInfo.errorCount > 3) return C.TIME_UNSET
+                // Для отдельных видео-сегментов (.ts/.m4s) разрешаем 4 быстрых повтора без перезапуска потока
+                if (loadErrorInfo.errorCount > 4) return C.TIME_UNSET
                 return when (loadErrorInfo.errorCount) {
                     1 -> 350L
                     2 -> 750L
-                    else -> 1300L
+                    3 -> 1250L
+                    else -> 1800L
                 }
             }
         }
@@ -8644,7 +8663,15 @@ class MainActivity : AppCompatActivity() {
                     "PLAYER_ERROR",
                     "ch='${currentChannel?.name}' code=${error.errorCodeName}(${error.errorCode}) msg='${error.message}' cause='$causeMsg' bufMs=${newPlayer.totalBufferedDuration}"
                 )
-                if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW) {
+                if (causeMsg.contains("Response code: 400", ignoreCase = true)) {
+                    runCatching { tokenStreamOkHttpClientBacking?.connectionPool?.evictAll() }
+                    runCatching { streamOkHttpClientBacking?.connectionPool?.evictAll() }
+                }
+                val isPlaylistStuck = error.cause is HlsPlaylistTracker.PlaylistStuckException ||
+                    error.cause is HlsPlaylistTracker.PlaylistResetException ||
+                    causeMsg.contains("PlaylistStuckException", ignoreCase = true) ||
+                    causeMsg.contains("PlaylistResetException", ignoreCase = true)
+                if (error.errorCode == PlaybackException.ERROR_CODE_BEHIND_LIVE_WINDOW || isPlaylistStuck) {
                     try {
                         newPlayer.seekToDefaultPosition()
                         newPlayer.prepare()
